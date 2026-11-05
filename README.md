@@ -10,7 +10,7 @@ React Native.
 **Swift Package Manager** — in Xcode: File → Add Package Dependencies…
 
 ```
-https://github.com/viewthrough/viewthrough-swift
+https://github.com/viewthrough/viewthrough-ios-sdk
 ```
 
 **Or just the file** — download
