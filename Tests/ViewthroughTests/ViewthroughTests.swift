@@ -267,6 +267,46 @@ final class ViewthroughTests: XCTestCase {
         XCTAssertEqual(StubProtocol.names(1), ["trial_started"])
     }
 
+    func testRequireConsentStoresAndSendsNothingUntilOptIn() {
+        var o = options()
+        o.requireConsent = true
+        let vt = Viewthrough(key: Self.key, options: o)
+        vt.paywallShown()
+        vt.identify("user_42")
+        vt.setAttribution(acquisitionSource: "tiktok")
+        vt.optOut()
+        flush(vt)
+        XCTAssertFalse(wait(0.3) { StubProtocol.count > 0 })
+        XCTAssertNil(defaults.string(forKey: stateKey))
+        XCTAssertNil(defaults.string(forKey: queueKey))
+        XCTAssertFalse(vt.isCollecting)
+
+        vt.optIn()
+        vt.paywallShown()
+        flush(vt)
+        XCTAssertTrue(wait { StubProtocol.count == 1 })
+        XCTAssertEqual(StubProtocol.names(0), ["install", "app_open", "paywall_shown"])
+        XCTAssertTrue(vt.isCollecting)
+        vt.close()
+
+        // Consent is remembered: no second install.
+        let again = Viewthrough(key: Self.key, options: o)
+        flush(again)
+        XCTAssertTrue(wait { StubProtocol.count == 2 })
+        XCTAssertEqual(StubProtocol.names(1), ["app_open"])
+
+        // Withdrawn consent: opt_out, then nothing — also after a restart.
+        again.optOut()
+        XCTAssertTrue(wait { StubProtocol.count == 3 })
+        XCTAssertEqual(StubProtocol.names(2), ["opt_out"])
+        again.close()
+        let third = Viewthrough(key: Self.key, options: o)
+        third.paywallShown()
+        flush(third)
+        XCTAssertFalse(wait(0.3) { StubProtocol.count > 3 })
+        XCTAssertFalse(third.isCollecting)
+    }
+
     func testOptOutSendsOptOutThenNothingAndOptInResumes() {
         let vt = make()
         flush(vt)

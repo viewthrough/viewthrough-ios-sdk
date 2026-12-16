@@ -29,10 +29,15 @@ import UIKit
 /// malformed (HTTP 400). Every event has a UUID; a batch sent twice counts
 /// once. A wrong key (HTTP 401) stops sending until the next start.
 ///
+/// Consent: with `Options.requireConsent = true` nothing is written to
+/// UserDefaults and nothing is sent until `optIn()` — for apps whose consent
+/// dialog decides whether attribution may run (ePrivacy Art. 5(3), German
+/// TDDDG § 25). The choice is remembered; `optOut()` withdraws it.
+///
 /// All work runs on one serial queue; no public method blocks the caller.
 public final class Viewthrough {
     public static let sdkName = "viewthrough-swift"
-    public static let sdkVersion = "0.1.0"
+    public static let sdkVersion = "0.2.0"
     public static let defaultEndpoint = URL(string: "https://viewthrough.app/api/v1/events")!
 
     /// The events that count. `track(_:props:)` accepts nothing else.
@@ -59,6 +64,9 @@ public final class Viewthrough {
         public var maxQueue: Int = 5000
         /// Send `app_open` on every start (default true).
         public var trackAppOpen: Bool = true
+        /// Wait for consent (default false): store nothing and send nothing
+        /// until `optIn()`. The choice is remembered across starts.
+        public var requireConsent: Bool = false
         /// Print what the SDK does.
         public var debug: Bool = false
         /// Defaults to CFBundleShortVersionString of the main bundle.
@@ -110,6 +118,8 @@ public final class Viewthrough {
     private let work = DispatchQueue(label: "app.viewthrough.sdk", qos: .utility)
     private let workKey = DispatchSpecificKey<UInt8>()
     private var state: Persisted
+    /// Whether `state` is in UserDefaults. False only while a fresh install waits for consent.
+    private var onDisk: Bool
     private var events: [QueuedEvent] = []
     private var attempt = 0
     private var stopped = false
@@ -136,6 +146,7 @@ public final class Viewthrough {
         let firstStart = loaded == nil
         if loaded == nil { loaded = Persisted(deviceId: UUID().uuidString.lowercased(), installedAt: now) }
         self.state = loaded!
+        self.onDisk = !firstStart
         work.setSpecific(key: workKey, value: 1)
 
         guard valid else {
@@ -146,12 +157,23 @@ public final class Viewthrough {
 
         work.async {
             self.events = QueuedEvent.loadQueue(from: opts.userDefaults, key: "\(ns):queue")
+            if firstStart && self.pending {
+                // Waiting for consent: the id lives in memory only, nothing is sent.
+                self.debugLog("requireConsent: nothing is stored or sent until optIn()")
+                return
+            }
             if firstStart {
                 // First start on this device: that is the install.
                 self.persistState()
                 self.enqueueNow("install", props: nil, userId: nil, at: now)
             }
-            if opts.trackAppOpen && !self.state.optedOut {
+            if self.pending {
+                // Stored by an earlier version without consent, or consent
+                // withdrawn: only a pending opt-out still leaves the device.
+                let before = self.events.count
+                self.events.removeAll { $0.event != "opt_out" && $0.event != "opt_in" }
+                if self.events.count != before { self.persistQueue() }
+            } else if opts.trackAppOpen && !self.state.optedOut {
                 self.enqueueNow("app_open", props: nil, userId: nil, at: now)
             }
             self.schedule(0)
@@ -209,7 +231,7 @@ public final class Viewthrough {
         }
         guard isEnabled else { return }
         work.async {
-            if self.state.userId == id { return }
+            if self.pending || self.state.userId == id { return }
             self.state.userId = id
             self.persistState()
             self.enqueueNow("identify", props: nil, userId: id, at: Date())
@@ -237,27 +259,50 @@ public final class Viewthrough {
         enqueue("set_attribution", props: clean, userId: nil)
     }
 
-    /// Stop collecting and tell the server to drop this device from every count.
+    /// Stop collecting and tell the server to drop this device from every
+    /// count. Events still waiting on the device are discarded, not sent.
+    /// Before any consent (`requireConsent`, nothing stored yet) there is
+    /// nothing to undo.
     public func optOut() {
         guard isEnabled else { return }
         work.async {
-            if self.state.optedOut { return }
-            self.enqueueNow("opt_out", props: nil, userId: nil, at: Date())
+            if self.state.optedOut || !self.onDisk { return }
+            self.events = []
             self.state.optedOut = true
+            if self.options.requireConsent { self.state.consent = false }
+            self.enqueueNow("opt_out", props: nil, userId: nil, at: Date())
             self.persistState()
             self.flushOnWork(completion: nil)
         }
     }
 
+    /// Resume after `optOut()` — or, with `requireConsent`, the user's
+    /// consent: only from here on is the device id stored and anything sent.
     public func optIn() {
         guard isEnabled else { return }
         work.async {
-            if !self.state.optedOut { return }
+            let wasPending = self.pending
+            let wasOptedOut = self.state.optedOut
+            if !wasPending && !wasOptedOut { return }
+            let fresh = !self.onDisk
+            let now = Date()
             self.state.optedOut = false
+            if self.options.requireConsent { self.state.consent = true }
+            if fresh { self.state.installedAt = now }
             self.persistState()
-            self.enqueueNow("opt_in", props: nil, userId: nil, at: Date())
+            // Consent on a fresh install: from here on it is the first start.
+            if fresh { self.enqueueNow("install", props: nil, userId: nil, at: now) }
+            if wasOptedOut { self.enqueueNow("opt_in", props: nil, userId: nil, at: now) }
+            if wasPending && self.options.trackAppOpen { self.enqueueNow("app_open", props: nil, userId: nil, at: now) }
         }
     }
+
+    /// Whether the SDK collects right now: not opted out and, with
+    /// `requireConsent`, consented.
+    public var isCollecting: Bool { sync { !pending && !state.optedOut } }
+
+    /// `requireConsent` and no `optIn()` yet (or consent withdrawn). On the work queue.
+    private var pending: Bool { options.requireConsent && !state.consent }
 
     /// The install's id: made on the first start, kept across logouts.
     public var deviceId: String { sync { state.deviceId } }
@@ -287,6 +332,7 @@ public final class Viewthrough {
     private func enqueue(_ event: String, props: [String: Any]?, userId: String?) {
         guard isEnabled else { return }
         work.async {
+            if self.pending { return }
             if self.state.optedOut && event != "opt_in" && event != "opt_out" { return }
             self.enqueueNow(event, props: props, userId: userId, at: Date())
         }
@@ -440,6 +486,9 @@ public final class Viewthrough {
     // MARK: - Internal: persistence
 
     private func persistState() {
+        // Before consent on a fresh install nothing touches the device.
+        if !onDisk && pending { return }
+        onDisk = true
         options.userDefaults.set(state.json, forKey: "\(namespace):state")
     }
 
@@ -667,6 +716,8 @@ struct Persisted {
     var userId: String?
     var optedOut: Bool = false
     var installedAt: Date?
+    /// Only meaningful with `requireConsent`: the user agreed via `optIn()`.
+    var consent: Bool = false
 
     init(deviceId: String, installedAt: Date?) {
         self.deviceId = deviceId
@@ -675,6 +726,7 @@ struct Persisted {
 
     var json: String {
         var d: [String: Any] = ["device_id": deviceId, "opted_out": optedOut]
+        if consent { d["consent"] = true }
         if let u = userId { d["user_id"] = u }
         if let i = installedAt { d["installed_at"] = Viewthrough.iso.string(from: i) }
         let data = (try? JSONSerialization.data(withJSONObject: d)) ?? Data("{}".utf8)
@@ -688,6 +740,7 @@ struct Persisted {
         var p = Persisted(deviceId: id, installedAt: (d["installed_at"] as? String).flatMap(Viewthrough.iso.date(from:)))
         p.userId = d["user_id"] as? String
         p.optedOut = (d["opted_out"] as? Bool) ?? false
+        p.consent = (d["consent"] as? Bool) ?? false
         return p
     }
 }

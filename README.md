@@ -100,13 +100,28 @@ vt.setAttribution(installUtmCampaign: campaign)
 
 Both are stored on the device, not counted as events.
 
-### Privacy
+### Privacy and consent
 
-- `vt.optOut()` stops collection and removes the device from every count;
-  `vt.optIn()` resumes.
+- **Consent first:** set `options.requireConsent = true` and the SDK writes
+  nothing to UserDefaults and sends nothing until `vt.optIn()` — call it when
+  the user agrees in your consent dialog. The choice is remembered;
+  `vt.optOut()` withdraws it. `vt.isCollecting` tells you the state.
+- `vt.optOut()` stops collection, discards events still waiting on the
+  device and removes the device from every count; `vt.optIn()` resumes.
+- What leaves the device: the random `device_id`, the `user_id` you pass to
+  `identify`, platform, app version, OS version, locale, SDK version, the
+  events with their timestamps and the props/attribution values you pass.
+  Do not put names, email addresses or other direct identifiers into props
+  or the user id.
 - No IP is stored. The country is derived on the server from the request
-  and the request is then forgotten.
-- No IDFA, no ATT prompt, no fingerprinting. `device_id` is a random UUID.
+  and the request is then forgotten; for rate limiting only a keyed hash of
+  the IP is kept, for at most two days.
+- No IDFA/advertising id, no ATT prompt, no fingerprinting. `device_id` is a
+  random UUID.
+- You decide whether and on which legal basis the SDK runs in your app (for
+  example consent under ePrivacy Art. 5(3) / German TDDDG § 25) and you tell
+  your users in your privacy policy. Viewthrough processes the data on your
+  behalf under its data processing agreement: https://viewthrough.app/avv
 
 ### How sending works
 
